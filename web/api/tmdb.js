@@ -60,8 +60,12 @@ export default async function handler(req, res) {
       signal: AbortSignal.timeout(12000),
     });
     const text = await upstream.text();
+    const isSearch = path.startsWith('/search/');
+    const cacheHeader = isSearch
+      ? 'public, s-maxage=120, stale-while-revalidate=300'
+      : 'public, s-maxage=600, stale-while-revalidate=1800';
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.setHeader('Cache-Control', 'public, s-maxage=300, stale-while-revalidate=600');
+    res.setHeader('Cache-Control', cacheHeader);
     return res.status(upstream.status).send(text);
   } catch (err) {
     return res.status(502).json({ error: 'Failed to reach TMDB.', detail: err?.message || String(err) });
