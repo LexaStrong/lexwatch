@@ -131,9 +131,9 @@ data class AppSettings(
     /** Playback keeps going when the app leaves the foreground, with a media notification. */
     val keepPlayingInBackground: Boolean = true,
     /** Ask before a stream runs on a metered network (once per app run). */
-    val warnBeforeMeteredStream: Boolean = true,
+    val warnBeforeMeteredStream: Boolean = false,
     /** Tallest rendition allowed while streaming on a metered network; 0 means no limit. */
-    val meteredMaxHeight: Int = 720,
+    val meteredMaxHeight: Int = 0,
     /** Hardware volume boost percentage via LoudnessEnhancer (100% = normal / 0 dB, up to 300%). */
     val volumeBoostPercent: Int = 100,
     /** Disk budget for artwork and title info; takes effect on the next start. */
