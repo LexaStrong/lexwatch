@@ -16,10 +16,14 @@ export default async function handler(req, res) {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
+  const readToken = process.env.TMDB_READ_ACCESS_TOKEN;
   const apiKey = process.env.TMDB_API_KEY;
-  if (!apiKey || apiKey === 'your_tmdb_api_key_here') {
+  const hasReadToken = Boolean(readToken && readToken !== 'your_tmdb_read_token_here');
+  const hasApiKey = Boolean(apiKey && apiKey !== 'your_tmdb_api_key_here');
+
+  if (!hasReadToken && !hasApiKey) {
     return res.status(503).json({
-      error: 'TMDB_API_KEY is not configured on this deployment. Add it in Vercel Project Settings -> Environment Variables.',
+      error: 'TMDB credentials are not configured on this deployment. Add TMDB_API_KEY or TMDB_READ_ACCESS_TOKEN in Vercel Project Settings -> Environment Variables.',
     });
   }
 
@@ -39,14 +43,20 @@ export default async function handler(req, res) {
       url.searchParams.set(key, String(value));
     }
   }
-  url.searchParams.set('api_key', apiKey);
   if (!url.searchParams.has('language')) {
     url.searchParams.set('language', 'en-US');
   }
 
+  const headers = { Accept: 'application/json' };
+  if (hasReadToken) {
+    headers.Authorization = `Bearer ${readToken}`;
+  } else {
+    url.searchParams.set('api_key', apiKey);
+  }
+
   try {
     const upstream = await fetch(url.toString(), {
-      headers: { Accept: 'application/json' },
+      headers,
       signal: AbortSignal.timeout(12000),
     });
     const text = await upstream.text();

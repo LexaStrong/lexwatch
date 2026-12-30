@@ -1,5 +1,8 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "installCommand": "",
+  "buildCommand": "npm run build",
   "outputDirectory": "public",
   "cleanUrls": true,
   "headers": [
@@ -18,16 +21,7 @@
       ]
     }
   ],
-  "functions": {
-    "api/download.js": {
-      "maxDuration": 60
-    },
-    "api/tmdb.js": {
-      "maxDuration": 15
-    }
-  },
   "rewrites": [
-    { "source": "/api/(.*)", "destination": "/api/$1" },
     { "source": "/((?!api/|.*\\..*).*)", "destination": "/index.html" }
   ]
 }
