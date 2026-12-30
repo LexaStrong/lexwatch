@@ -1,0 +1,15 @@
+{
+  "name": "lexwatch-web",
+  "version": "3.0.0",
+  "private": true,
+  "description": "Lexwatch web app — ad-free movie, series, and anime discovery, playback, and direct downloads.",
+  "type": "module",
+  "scripts": {
+    "build": "node --check api/tmdb.js && node --check api/download.js && node --check public/app.js && echo 'Lexwatch web build verified.'",
+    "dev": "npx vercel dev",
+    "deploy": "npx vercel --prod"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

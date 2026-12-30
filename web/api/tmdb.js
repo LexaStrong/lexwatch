@@ -1,0 +1,59 @@
+const TMDB_BASE = 'https://api.themoviedb.org/3';
+
+const ALLOWED_PATH_PREFIXES = [
+  '/trending/',
+  '/discover/',
+  '/search/',
+  '/movie/',
+  '/tv/',
+  '/genre/',
+  '/configuration',
+];
+
+export default async function handler(req, res) {
+  if (req.method !== 'GET') {
+    res.setHeader('Allow', 'GET');
+    return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  const apiKey = process.env.TMDB_API_KEY;
+  if (!apiKey || apiKey === 'your_tmdb_api_key_here') {
+    return res.status(503).json({
+      error: 'TMDB_API_KEY is not configured on this deployment. Add it in Vercel Project Settings -> Environment Variables.',
+    });
+  }
+
+  const rawPath = String(req.query.path || '/trending/all/week');
+  const path = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
+
+  if (path.includes('..') || !ALLOWED_PATH_PREFIXES.some((prefix) => path.startsWith(prefix))) {
+    return res.status(400).json({ error: 'Unsupported TMDB path.' });
+  }
+
+  const url = new URL(`${TMDB_BASE}${path}`);
+  for (const [key, value] of Object.entries(req.query)) {
+    if (key === 'path' || value === undefined) continue;
+    if (Array.isArray(value)) {
+      url.searchParams.set(key, value[0]);
+    } else {
+      url.searchParams.set(key, String(value));
+    }
+  }
+  url.searchParams.set('api_key', apiKey);
+  if (!url.searchParams.has('language')) {
+    url.searchParams.set('language', 'en-US');
+  }
+
+  try {
+    const upstream = await fetch(url.toString(), {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(12000),
+    });
+    const text = await upstream.text();
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, s-maxage=300, stale-while-revalidate=600');
+    return res.status(upstream.status).send(text);
+  } catch (err) {
+    return res.status(502).json({ error: 'Failed to reach TMDB.', detail: err?.message || String(err) });
+  }
+}
