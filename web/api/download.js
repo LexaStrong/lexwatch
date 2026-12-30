@@ -141,6 +141,10 @@ export default async function handler(req, res) {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
     Accept: '*/*',
   };
+  const rawReferer = String(req.query.referer || '').trim();
+  if (rawReferer && /^https?:\/\//i.test(rawReferer)) {
+    upstreamHeaders.Referer = rawReferer;
+  }
   if (req.headers.range) {
     upstreamHeaders.Range = req.headers.range;
   }

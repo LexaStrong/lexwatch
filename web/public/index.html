@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="theme-color" content="#050507" />
-  <meta name="description" content="Lexwatch — Ad-free movies, series, and anime discovery, playback, and direct downloads." />
+  <meta name="description" content="Lexwatch — Ad-free movies, series, and anime streaming and direct downloads." />
   <title>Lexwatch</title>
   <link rel="icon" type="image/png" href="/icon.png" />
   <link rel="apple-touch-icon" href="/icon.png" />
@@ -47,8 +47,8 @@
   <main id="app" class="main">
     <section id="configBanner" class="notice-banner hidden" role="alert">
       <div>
-        <strong>TMDB API key required.</strong>
-        Add <code>TMDB_API_KEY</code> in your Vercel Project Settings &rarr; Environment Variables (or local <code>.env</code>), then redeploy.
+        <strong>TMDB credentials required.</strong>
+        Add <code>TMDB_API_KEY</code> or <code>TMDB_READ_ACCESS_TOKEN</code> in Vercel Project Settings &rarr; Environment Variables, then redeploy.
       </div>
     </section>
 
@@ -85,7 +85,7 @@
     </div>
   </footer>
 
-  <!-- Title Details & Download Modal -->
+  <!-- Title Details & Auto-Source Modal -->
   <div id="detailsModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="detailTitle">
     <div class="modal-backdrop" data-close="detailsModal"></div>
     <div class="modal-dialog">
@@ -102,19 +102,9 @@
             <div id="detailGenres" class="detail-genres"></div>
             <p id="detailOverview" class="detail-overview"></p>
 
-            <div class="stream-panel">
-              <label for="streamUrlInput" class="stream-label">Direct video URL (MP4, WebM, MKV, or M3U8)</label>
-              <div class="stream-input-row">
-                <input
-                  id="streamUrlInput"
-                  type="url"
-                  class="stream-input"
-                  placeholder="https://example.com/video.mp4 or stream.m3u8"
-                />
-              </div>
-              <p class="stream-hint">
-                Downloads wrap the video file directly using the exact title shown above.
-              </p>
+            <div class="source-status-row" id="sourceStatusRow">
+              <span class="source-dot" id="sourceDot"></span>
+              <span id="sourceStatusText">Checking streaming sources...</span>
             </div>
 
             <div class="detail-actions">
@@ -142,22 +132,31 @@
     </div>
   </div>
 
-  <!-- Built-in Ad-Free Video Player Modal -->
+  <!-- Built-in Streaming Player Modal -->
   <div id="playerModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="playerTitle">
     <div class="modal-backdrop" data-close="playerModal"></div>
     <div class="player-dialog">
       <div class="player-header">
-        <div>
+        <div class="player-title-wrap">
           <h3 id="playerTitle" class="player-title"></h3>
-          <span class="player-subtitle">Lexwatch Ad-Free Player</span>
+          <span id="playerSubtitle" class="player-subtitle">Lexwatch Player</span>
         </div>
         <div class="player-header-actions">
+          <select id="playerSourceSelect" class="season-select hidden" aria-label="Select stream source"></select>
           <button id="playerDownloadBtn" class="btn btn-accent btn-sm" type="button">Download</button>
           <button class="modal-close inline-close" type="button" data-close="playerModal" aria-label="Close player">&times;</button>
         </div>
       </div>
-      <div class="player-stage">
+      <div class="player-stage" id="playerStage">
         <video id="videoPlayer" controls playsinline preload="metadata"></video>
+        <iframe
+          id="embedPlayer"
+          class="embed-player hidden"
+          allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
+          allowfullscreen
+          referrerpolicy="origin"
+          title="Lexwatch stream player"
+        ></iframe>
       </div>
       <div id="playerStatus" class="player-status hidden"></div>
     </div>

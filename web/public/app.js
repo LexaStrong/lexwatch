@@ -1,16 +1,22 @@
 const TMDB_IMAGE = 'https://image.tmdb.org/t/p';
 const STORAGE_SAVED_KEY = 'lexwatch_saved_v1';
-const STORAGE_STREAMS_KEY = 'lexwatch_streams_v1';
 
 const state = {
   tab: 'home',
   heroItem: null,
   currentItem: null,
   currentTitle: '',
-  currentStreamUrl: '',
+  currentImdbId: null,
+  resolvedCache: new Map(),
+  activeStreams: [],
+  activeEmbeds: [],
+  activeStreamIndex: -1,
+  activeEmbedIndex: -1,
+  activeMode: 'direct',
+  playerTarget: null,
   hlsInstance: null,
+  hlsScriptPromise: null,
   saved: loadJson(STORAGE_SAVED_KEY, []),
-  streams: loadJson(STORAGE_STREAMS_KEY, {}),
 };
 
 const els = {
@@ -35,7 +41,8 @@ const els = {
   detailMeta: document.getElementById('detailMeta'),
   detailGenres: document.getElementById('detailGenres'),
   detailOverview: document.getElementById('detailOverview'),
-  streamUrlInput: document.getElementById('streamUrlInput'),
+  sourceDot: document.getElementById('sourceDot'),
+  sourceStatusText: document.getElementById('sourceStatusText'),
   detailPlayBtn: document.getElementById('detailPlayBtn'),
   detailDownloadBtn: document.getElementById('detailDownloadBtn'),
   detailSaveBtn: document.getElementById('detailSaveBtn'),
@@ -47,8 +54,11 @@ const els = {
   episodesList: document.getElementById('episodesList'),
   playerModal: document.getElementById('playerModal'),
   playerTitle: document.getElementById('playerTitle'),
+  playerSubtitle: document.getElementById('playerSubtitle'),
+  playerSourceSelect: document.getElementById('playerSourceSelect'),
   playerDownloadBtn: document.getElementById('playerDownloadBtn'),
   videoPlayer: document.getElementById('videoPlayer'),
+  embedPlayer: document.getElementById('embedPlayer'),
   playerStatus: document.getElementById('playerStatus'),
   toast: document.getElementById('toast'),
 };
@@ -75,7 +85,7 @@ function showToast(message) {
   els.toast.textContent = message;
   els.toast.classList.remove('hidden');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => els.toast.classList.add('hidden'), 3200);
+  toastTimer = setTimeout(() => els.toast.classList.add('hidden'), 3600);
 }
 
 function itemId(item) {
@@ -130,6 +140,40 @@ function syncSaveButtons() {
   }
 }
 
+function setSourceStatus(mode, text) {
+  els.sourceDot.className = `source-dot ${mode}`;
+  els.sourceStatusText.textContent = text;
+}
+
+function cacheKeyForTarget(target) {
+  return `${target.type}:${target.tmdbId}:${target.season || 0}:${target.episode || 0}`;
+}
+
+async function resolveStreams(target) {
+  const key = cacheKeyForTarget(target);
+  if (state.resolvedCache.has(key)) {
+    return state.resolvedCache.get(key);
+  }
+  const params = new URLSearchParams({
+    type: target.type,
+    tmdbId: String(target.tmdbId),
+  });
+  if (target.type === 'tv') {
+    params.set('season', String(target.season || 1));
+    params.set('episode', String(target.episode || 1));
+  }
+  if (target.imdbId) {
+    params.set('imdbId', target.imdbId);
+  }
+  const res = await fetch(`/api/streams?${params.toString()}`);
+  if (!res.ok) {
+    throw new Error(`Could not query streaming sources (${res.status}).`);
+  }
+  const data = await res.json();
+  state.resolvedCache.set(key, data);
+  return data;
+}
+
 /**
  * Strips only OS-forbidden filename characters while preserving the exact title text
  * displayed on the site.
@@ -168,10 +212,6 @@ function hideProgress() {
   els.downloadProgressBar.style.width = '0%';
 }
 
-/**
- * Wraps and downloads an HLS (.m3u8) stream into a single local video file
- * named exactly after the title on the site.
- */
 async function downloadHlsWrapped(m3u8Url, exactTitle) {
   setProgress(5, `Fetching playlist for "${exactTitle}"...`);
   const playlistRes = await fetch(m3u8Url);
@@ -181,7 +221,6 @@ async function downloadHlsWrapped(m3u8Url, exactTitle) {
   let playlistText = await playlistRes.text();
   let baseUrl = m3u8Url;
 
-  // Resolve master playlist to highest-bandwidth variant
   if (playlistText.includes('#EXT-X-STREAM-INF')) {
     const lines = playlistText.split(/\r?\n/);
     let bestBw = -1;
@@ -198,7 +237,7 @@ async function downloadHlsWrapped(m3u8Url, exactTitle) {
         }
       }
     }
-    if (!bestUrl) throw new Error('No playable HLS variant found in playlist.');
+    if (!bestUrl) throw new Error('No playable HLS variant found.');
     const variantRes = await fetch(bestUrl);
     if (!variantRes.ok) throw new Error(`Variant playlist failed (HTTP ${variantRes.status}).`);
     playlistText = await variantRes.text();
@@ -233,57 +272,228 @@ async function downloadHlsWrapped(m3u8Url, exactTitle) {
   a.remove();
   setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
   setProgress(100, `Downloaded "${fileName}".`);
-  showToast(`Downloading "${fileName}"`);
+  showToast(`Downloaded "${fileName}"`);
 }
 
-/**
- * Direct video download entry point.
- * - For progressive video files (MP4/WebM/MKV/MOV/TS): immediately wraps via
- *   /api/download so Content-Disposition uses the exact title shown on the site.
- * - For HLS (.m3u8) streams: wraps all segments into a single video file directly
- *   in the browser named with the exact title shown on the site.
- */
-async function triggerDirectDownload(streamUrl, exactTitle) {
-  const url = String(streamUrl || '').trim();
-  const title = String(exactTitle || state.currentTitle || 'Lexwatch Video').trim();
-
-  if (!url) {
-    showToast('Enter a direct video URL first to download.');
-    els.streamUrlInput?.focus();
-    return;
+async function startAutoDownload(target, triggerBtn) {
+  const exactTitle = String(target.title || state.currentTitle || 'Lexwatch Video').trim();
+  const originalLabel = triggerBtn ? triggerBtn.textContent : 'Download';
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = 'Finding file...';
   }
+  setProgress(12, `Searching sources for "${exactTitle}"...`);
 
   try {
-    const parsed = new URL(url);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      throw new Error('Only http:// and https:// video links are supported.');
+    const resolved = await resolveStreams(target);
+    const streams = Array.isArray(resolved.streams) ? resolved.streams : [];
+    const best =
+      streams.find((s) => s.type !== 'm3u8') ||
+      streams[0];
+
+    if (!best) {
+      hideProgress();
+      showToast(`No downloadable video file found for "${exactTitle}" from active sources yet.`);
+      return;
+    }
+
+    if (best.type === 'm3u8' || inferExtFromUrl(best.url) === 'm3u8') {
+      await downloadHlsWrapped(best.url, exactTitle);
+      return;
+    }
+
+    const ext = best.type || inferExtFromUrl(best.url);
+    const fileName = sanitizeExactFilename(exactTitle, ext);
+    const params = new URLSearchParams({
+      url: best.url,
+      title: exactTitle,
+      ext,
+    });
+    if (best.referer) params.set('referer', best.referer);
+
+    const a = document.createElement('a');
+    a.href = `/api/download?${params.toString()}`;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setProgress(100, `Started direct download: "${fileName}"`);
+    showToast(`Downloading "${fileName}"`);
+  } catch (err) {
+    hideProgress();
+    showToast(err?.message || `Could not download "${exactTitle}".`);
+  } finally {
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = originalLabel;
+    }
+  }
+}
+
+async function loadHlsLibrary() {
+  if (window.Hls) return window.Hls;
+  if (!state.hlsScriptPromise) {
+    state.hlsScriptPromise = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = 'https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js';
+      s.onload = () => resolve(window.Hls);
+      s.onerror = () => reject(new Error('Could not load HLS playback library.'));
+      document.head.appendChild(s);
+    });
+  }
+  return state.hlsScriptPromise;
+}
+
+function populateSourceSelector() {
+  const select = els.playerSourceSelect;
+  select.innerHTML = '';
+
+  if (state.activeStreams.length) {
+    const group = document.createElement('optgroup');
+    group.label = 'Direct Streams';
+    state.activeStreams.forEach((s, idx) => {
+      const opt = document.createElement('option');
+      opt.value = `direct:${idx}`;
+      opt.textContent = s.name || `${s.source} · ${s.quality}`;
+      group.appendChild(opt);
+    });
+    select.appendChild(group);
+  }
+
+  if (state.activeEmbeds.length) {
+    const group = document.createElement('optgroup');
+    group.label = 'Streaming Servers';
+    state.activeEmbeds.forEach((e, idx) => {
+      const opt = document.createElement('option');
+      opt.value = `embed:${idx}`;
+      opt.textContent = `${e.source} (Player)`;
+      group.appendChild(opt);
+    });
+    select.appendChild(group);
+  }
+
+  const totalOptions = state.activeStreams.length + state.activeEmbeds.length;
+  select.classList.toggle('hidden', totalOptions === 0);
+  if (state.activeMode === 'direct' && state.activeStreamIndex >= 0) {
+    select.value = `direct:${state.activeStreamIndex}`;
+  } else if (state.activeMode === 'embed' && state.activeEmbedIndex >= 0) {
+    select.value = `embed:${state.activeEmbedIndex}`;
+  }
+}
+
+function destroyActivePlayback() {
+  if (state.hlsInstance) {
+    state.hlsInstance.destroy();
+    state.hlsInstance = null;
+  }
+  els.videoPlayer.onerror = null;
+  els.videoPlayer.pause();
+  els.videoPlayer.removeAttribute('src');
+  els.videoPlayer.load();
+  els.embedPlayer.src = 'about:blank';
+}
+
+async function playDirectStream(index) {
+  const stream = state.activeStreams[index];
+  if (!stream) {
+    if (state.activeEmbeds.length > 0) return playEmbed(0);
+    els.playerStatus.textContent = 'No playable stream is available for this title yet.';
+    els.playerStatus.classList.remove('hidden');
+    return;
+  }
+
+  destroyActivePlayback();
+  state.activeMode = 'direct';
+  state.activeStreamIndex = index;
+  els.embedPlayer.classList.add('hidden');
+  els.videoPlayer.classList.remove('hidden');
+  els.playerSubtitle.textContent = `${stream.source} · ${stream.quality} · Direct`;
+  els.playerStatus.classList.add('hidden');
+  populateSourceSelector();
+
+  const video = els.videoPlayer;
+  const fallbackToNext = () => {
+    if (index + 1 < state.activeStreams.length) {
+      playDirectStream(index + 1);
+    } else if (state.activeEmbeds.length > 0) {
+      playEmbed(0);
+    } else {
+      els.playerStatus.textContent = 'Direct stream failed to load.';
+      els.playerStatus.classList.remove('hidden');
+    }
+  };
+
+  video.onerror = fallbackToNext;
+
+  const isHls = stream.type === 'm3u8' || inferExtFromUrl(stream.url) === 'm3u8';
+  if (isHls && !video.canPlayType('application/vnd.apple.mpegurl')) {
+    try {
+      const Hls = await loadHlsLibrary();
+      if (Hls && Hls.isSupported()) {
+        const hls = new Hls({ enableWorker: true });
+        state.hlsInstance = hls;
+        hls.on(Hls.Events.ERROR, (_e, data) => {
+          if (data?.fatal) fallbackToNext();
+        });
+        hls.loadSource(stream.url);
+        hls.attachMedia(video);
+        video.play().catch(() => {});
+        return;
+      }
+    } catch {
+      fallbackToNext();
+      return;
+    }
+  }
+
+  video.src = stream.url;
+  video.play().catch(() => {});
+}
+
+function playEmbed(index) {
+  const embed = state.activeEmbeds[index];
+  if (!embed) return;
+  destroyActivePlayback();
+  state.activeMode = 'embed';
+  state.activeEmbedIndex = index;
+  els.videoPlayer.classList.add('hidden');
+  els.embedPlayer.classList.remove('hidden');
+  els.playerSubtitle.textContent = `${embed.source} · Stream Player`;
+  els.playerStatus.textContent = 'Switch servers from the dropdown if a source is slow or unavailable.';
+  els.playerStatus.classList.remove('hidden');
+  els.embedPlayer.src = embed.url;
+  populateSourceSelector();
+}
+
+async function openAutoPlayer(target) {
+  state.playerTarget = target;
+  state.currentTitle = target.title;
+  els.playerTitle.textContent = target.title;
+  els.playerSubtitle.textContent = 'Resolving sources...';
+  els.playerStatus.textContent = 'Finding the best available stream...';
+  els.playerStatus.classList.remove('hidden');
+  els.playerSourceSelect.classList.add('hidden');
+  els.videoPlayer.classList.add('hidden');
+  els.embedPlayer.classList.add('hidden');
+  els.playerModal.classList.remove('hidden');
+
+  try {
+    const resolved = await resolveStreams(target);
+    state.activeStreams = Array.isArray(resolved.streams) ? resolved.streams : [];
+    state.activeEmbeds = Array.isArray(resolved.embeds) ? resolved.embeds : [];
+
+    if (state.activeStreams.length > 0) {
+      await playDirectStream(0);
+    } else if (state.activeEmbeds.length > 0) {
+      playEmbed(0);
+    } else {
+      els.playerSubtitle.textContent = 'No sources available';
+      els.playerStatus.textContent = `No streaming sources responded for "${target.title}".`;
     }
   } catch (err) {
-    showToast(err?.message || 'Invalid video URL.');
-    return;
+    els.playerSubtitle.textContent = 'Error';
+    els.playerStatus.textContent = err?.message || 'Failed to resolve streaming sources.';
   }
-
-  const ext = inferExtFromUrl(url);
-  if (ext === 'm3u8') {
-    try {
-      await downloadHlsWrapped(url, title);
-    } catch (err) {
-      hideProgress();
-      showToast(err?.message || 'Could not wrap HLS stream for download.');
-    }
-    return;
-  }
-
-  const wrappedUrl = `/api/download?url=${encodeURIComponent(url)}&title=${encodeURIComponent(title)}&ext=${encodeURIComponent(ext)}`;
-  const fileName = sanitizeExactFilename(title, ext);
-
-  const a = document.createElement('a');
-  a.href = wrappedUrl;
-  a.download = fileName;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  showToast(`Starting direct download: "${fileName}"`);
 }
 
 async function tmdbFetch(path, params = {}) {
@@ -291,7 +501,7 @@ async function tmdbFetch(path, params = {}) {
   const res = await fetch(`/api/tmdb?${qs.toString()}`);
   if (res.status === 503) {
     els.configBanner.classList.remove('hidden');
-    throw new Error('TMDB API key not configured.');
+    throw new Error('TMDB credentials are not configured.');
   }
   if (!res.ok) {
     throw new Error(`TMDB request failed (${res.status}).`);
@@ -480,9 +690,24 @@ async function runSearch(query) {
   }
 }
 
+function currentDetailsTarget() {
+  const item = state.currentItem;
+  if (!item) return null;
+  const type = item.media_type || (item.first_air_date ? 'tv' : 'movie');
+  return {
+    type,
+    tmdbId: item.id,
+    imdbId: state.currentImdbId || item.imdb_id || null,
+    season: type === 'tv' ? Number(els.seasonSelect.value || 1) : null,
+    episode: type === 'tv' ? 1 : null,
+    title: state.currentTitle || itemTitle(item),
+  };
+}
+
 async function openDetails(item) {
   const type = item.media_type || (item.first_air_date ? 'tv' : 'movie');
   state.currentItem = { ...item, media_type: type };
+  state.currentImdbId = null;
   const exactTitle = itemTitle(item);
   state.currentTitle = exactTitle;
   hideProgress();
@@ -498,15 +723,37 @@ async function openDetails(item) {
   els.detailHero.style.backgroundImage = item.backdrop_path
     ? `url("${TMDB_IMAGE}/w1280${item.backdrop_path}")`
     : 'url("/banner.jpg")';
-  els.streamUrlInput.value = state.streams[itemId(state.currentItem)] || '';
   els.episodesSection.classList.add('hidden');
   els.episodesList.innerHTML = '';
   syncSaveButtons();
+  setSourceStatus('loading', 'Checking streaming sources...');
   els.detailsModal.classList.remove('hidden');
+
+  // Pre-resolve streams in the background while loading full TMDB details
+  const initialTarget = { type, tmdbId: item.id, season: type === 'tv' ? 1 : null, episode: type === 'tv' ? 1 : null, title: exactTitle };
+  resolveStreams(initialTarget)
+    .then((resolved) => {
+      if (!state.currentItem || state.currentItem.id !== item.id) return;
+      if (resolved.imdbId) state.currentImdbId = resolved.imdbId;
+      const directCount = (resolved.streams || []).length;
+      const embedCount = (resolved.embeds || []).length;
+      if (directCount > 0) {
+        setSourceStatus('ready', `${directCount} direct download${directCount > 1 ? 's' : ''} ready · ${embedCount} servers`);
+      } else if (embedCount > 0) {
+        setSourceStatus('fallback', `${embedCount} streaming servers ready`);
+      } else {
+        setSourceStatus('', 'No sources available yet');
+      }
+    })
+    .catch(() => {
+      if (!state.currentItem || state.currentItem.id !== item.id) return;
+      setSourceStatus('', 'Could not reach sources right now');
+    });
 
   try {
     const details = await tmdbFetch(`/${type}/${item.id}`);
     state.currentItem = { ...state.currentItem, ...details, media_type: type };
+    if (details.imdb_id) state.currentImdbId = details.imdb_id;
     els.detailTitle.textContent = itemTitle(details);
     state.currentTitle = itemTitle(details);
     els.detailOverview.textContent = details.overview || 'No description available.';
@@ -547,6 +794,14 @@ async function loadSeason(tvId, seasonNumber, showTitle) {
       const s = String(seasonNumber).padStart(2, '0');
       const e = String(ep.episode_number).padStart(2, '0');
       const exactEpTitle = `${showTitle} - S${s}E${e}${ep.name ? ` - ${ep.name}` : ''}`;
+      const epTarget = {
+        type: 'tv',
+        tmdbId: tvId,
+        imdbId: state.currentImdbId,
+        season: seasonNumber,
+        episode: ep.episode_number,
+        title: exactEpTitle,
+      };
       const row = document.createElement('div');
       row.className = 'episode-row';
       const still = ep.still_path ? `${TMDB_IMAGE}/w300${ep.still_path}` : '/banner.jpg';
@@ -562,12 +817,11 @@ async function loadSeason(tvId, seasonNumber, showTitle) {
         </div>
       `;
       row.querySelector('[data-action="watch"]').addEventListener('click', () => {
-        const url = rememberStreamUrl();
-        openPlayer(url, exactEpTitle);
+        openAutoPlayer(epTarget);
       });
-      row.querySelector('[data-action="download"]').addEventListener('click', () => {
-        const url = rememberStreamUrl();
-        triggerDirectDownload(url, exactEpTitle);
+      const dlBtn = row.querySelector('[data-action="download"]');
+      dlBtn.addEventListener('click', () => {
+        startAutoDownload(epTarget, dlBtn);
       });
       els.episodesList.appendChild(row);
     }
@@ -576,59 +830,12 @@ async function loadSeason(tvId, seasonNumber, showTitle) {
   }
 }
 
-function rememberStreamUrl() {
-  const url = els.streamUrlInput.value.trim();
-  if (state.currentItem && url) {
-    state.streams[itemId(state.currentItem)] = url;
-    saveJson(STORAGE_STREAMS_KEY, state.streams);
-  }
-  return url;
-}
-
-function openPlayer(streamUrl, exactTitle) {
-  const url = String(streamUrl || '').trim();
-  const title = exactTitle || state.currentTitle || 'Lexwatch';
-  state.currentTitle = title;
-  state.currentStreamUrl = url;
-  els.playerTitle.textContent = title;
-  els.playerStatus.classList.add('hidden');
-  els.playerModal.classList.remove('hidden');
-
-  if (!url) {
-    els.videoPlayer.removeAttribute('src');
-    els.videoPlayer.load();
-    els.playerStatus.textContent = 'Paste a direct MP4, WebM, MKV, or M3U8 stream URL in the title dialog to play and download.';
-    els.playerStatus.classList.remove('hidden');
-    return;
-  }
-
-  if (state.hlsInstance) {
-    state.hlsInstance.destroy();
-    state.hlsInstance = null;
-  }
-
-  const video = els.videoPlayer;
-  if (inferExtFromUrl(url) === 'm3u8' && !video.canPlayType('application/vnd.apple.mpegurl')) {
-    els.playerStatus.textContent = 'Your browser does not play HLS natively. You can still click Download to wrap and save the video directly.';
-    els.playerStatus.classList.remove('hidden');
-  }
-
-  video.src = url;
-  video.play().catch(() => {});
-}
-
 function closeModal(id) {
   const modal = document.getElementById(id);
   if (!modal) return;
   modal.classList.add('hidden');
   if (id === 'playerModal') {
-    els.videoPlayer.pause();
-    els.videoPlayer.removeAttribute('src');
-    els.videoPlayer.load();
-    if (state.hlsInstance) {
-      state.hlsInstance.destroy();
-      state.hlsInstance = null;
-    }
+    destroyActivePlayback();
   }
 }
 
@@ -669,7 +876,15 @@ els.searchForm.addEventListener('submit', (e) => {
 });
 
 els.heroWatchBtn.addEventListener('click', () => {
-  if (state.heroItem) openDetails(state.heroItem);
+  if (!state.heroItem) return;
+  const type = state.heroItem.media_type || (state.heroItem.first_air_date ? 'tv' : 'movie');
+  openAutoPlayer({
+    type,
+    tmdbId: state.heroItem.id,
+    season: type === 'tv' ? 1 : null,
+    episode: type === 'tv' ? 1 : null,
+    title: itemTitle(state.heroItem),
+  });
 });
 els.heroDetailsBtn.addEventListener('click', () => {
   if (state.heroItem) openDetails(state.heroItem);
@@ -679,19 +894,26 @@ els.heroSaveBtn.addEventListener('click', () => {
 });
 
 els.detailPlayBtn.addEventListener('click', () => {
-  const url = rememberStreamUrl();
-  openPlayer(url, state.currentTitle);
+  const target = currentDetailsTarget();
+  if (target) openAutoPlayer(target);
 });
 els.detailDownloadBtn.addEventListener('click', () => {
-  const url = rememberStreamUrl();
-  triggerDirectDownload(url, state.currentTitle);
+  const target = currentDetailsTarget();
+  if (target) startAutoDownload(target, els.detailDownloadBtn);
 });
 els.detailSaveBtn.addEventListener('click', () => {
   if (state.currentItem) toggleSave(state.currentItem);
 });
 
 els.playerDownloadBtn.addEventListener('click', () => {
-  triggerDirectDownload(state.currentStreamUrl, state.currentTitle);
+  if (state.playerTarget) startAutoDownload(state.playerTarget, els.playerDownloadBtn);
+});
+
+els.playerSourceSelect.addEventListener('change', () => {
+  const [mode, idxStr] = els.playerSourceSelect.value.split(':');
+  const idx = Number(idxStr);
+  if (mode === 'direct') playDirectStream(idx);
+  else if (mode === 'embed') playEmbed(idx);
 });
 
 els.seasonSelect.addEventListener('change', () => {
